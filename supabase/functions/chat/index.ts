@@ -268,9 +268,131 @@ function json(status: number, body: unknown): Response {
   });
 }
 
+// ---------- 流式（SSE）----------
+// 前端带 stream: true（或 Accept: text/event-stream）时，把上游的增量原样转给浏览器：
+//   data: {"delta":"你"}      ← 每个增量
+//   data: {"done":true}       ← 结束
+//   data: {"error":"..."}     ← 中途出错（前端会把已显示的部分留下）
+// 这样访客 0.3~0.6 秒就能看到第一个字，而不是干等 2~3 秒。
+function sseHeaders(): Record<string, string> {
+  return {
+    ...corsHeaders(),
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no", // 让反代/网关别攒包
+  };
+}
+
+function sseChunk(payload: unknown): Uint8Array {
+  return new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
+}
+
+/** 逐块读取上游 SSE，解析出增量文本并通过 onDelta 交出去；返回完整回答。 */
+async function pumpUpstream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  onDelta: (delta: string) => void,
+): Promise<string> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let answer = "";
+  let finished = false;
+
+  while (!finished) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let cut = -1;
+    while ((cut = buffer.indexOf("\n\n")) >= 0) {
+      const event = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      for (const rawLine of event.split("\n")) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue; // 忽略心跳/注释行
+        const payload = line.slice(5).trim();
+        if (!payload) continue;
+        if (payload === "[DONE]") {
+          finished = true;
+          break;
+        }
+        try {
+          const obj = JSON.parse(payload);
+          const delta = obj?.choices?.[0]?.delta?.content;
+          if (typeof delta === "string" && delta) {
+            answer += delta;
+            onDelta(delta);
+          }
+        } catch {
+          // 半包/非 JSON 心跳：忽略，等下一个 \n\n
+        }
+      }
+      if (finished) break;
+    }
+  }
+  return answer;
+}
+
+/** 把上游流包装成返回给浏览器的 SSE 响应；结束时照常写 dialog。 */
+function streamReply(
+  upstream: Response,
+  ctx: { sessionId: string | null; pageUrl: string | null; question: string; startedAt: number },
+): Response {
+  const reader = upstream.body!.getReader();
+
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      let closed = false;
+      const finish = (extra?: Record<string, unknown>) => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.enqueue(sseChunk({ ...(extra ?? {}), done: true }));
+        } catch { /* 客户端已断开 */ }
+        try {
+          controller.close();
+        } catch { /* 已关闭 */ }
+      };
+
+      void (async () => {
+        let answer = "";
+        try {
+          answer = await pumpUpstream(reader, (delta) => {
+            controller.enqueue(sseChunk({ delta }));
+          });
+          finish();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[chat] 流式中断: ${message}`);
+          finish({ error: "回答中途断开" });
+        }
+
+        // 只有真正拿到内容才记录，报错/空回答不污染 dialog
+        if (answer.trim()) {
+          fireAndForget(recordDialog({
+            session_id: ctx.sessionId,
+            page_url: ctx.pageUrl,
+            question: ctx.question.slice(0, QUESTION_MAX),
+            answer: answer.trim().slice(0, ANSWER_MAX),
+            model: MODEL,
+            latency_ms: Date.now() - ctx.startedAt,
+            source: "supabase-edge-function",
+          }));
+        }
+      })();
+    },
+    cancel() {
+      // 访客关掉页面/切走：停止读取上游，省一次 token
+      try {
+        void reader.cancel();
+      } catch { /* ignore */ }
+    },
+  });
+
+  return new Response(body, { headers: sseHeaders() });
+}
+
 /** 可选的密钥校验：只有配置了 SITE_ANON_KEY 才生效（密钥是公开 key，作用是挡裸扫描）。 */
-function keyAllowed(req: Request): boolean {
-  const expected = (Deno.env.get("SITE_ANON_KEY") ?? "").trim();
+function keyAllowed(req: Request): boolean {  const expected = (Deno.env.get("SITE_ANON_KEY") ?? "").trim();
   if (!expected) return true;
   const apikey = (req.headers.get("apikey") ?? "").trim();
   const auth = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
@@ -344,6 +466,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
     session_id?: unknown;
     pageUrl?: unknown;
     page_url?: unknown;
+    stream?: unknown;
   };
   let messages = cleanMessages(payloadObj.messages);
   if (!messages.length && typeof payloadObj.message === "string" && payloadObj.message.trim()) {
@@ -360,16 +483,22 @@ Deno.serve(async (req: Request): Promise<Response> => {
   // 资料每轮现取（带 60s 缓存）：改了 profile 表，最多一分钟就对访客生效
   const systemPrompt = await buildSystemPrompt();
 
+  // 是否走流式：显式 body.stream=true，或者浏览器声明 Accept: text/event-stream。
+  // 老浏览器不带这个头 → 走原来的整段返回，行为不变。
+  const accept = (req.headers.get("accept") ?? "").toLowerCase();
+  const wantStream = payloadObj.stream === true || accept.includes("text/event-stream");
+
   const upstreamBody: Record<string, unknown> = {
     model: MODEL,
     messages: [{ role: "system", content: systemPrompt }, ...messages],
     temperature: TEMPERATURE,
     max_tokens: MAX_TOKENS,
-    stream: false,
+    stream: wantStream,
   };
   // temperature 只在非思考模式生效（思考模式下会被忽略）
   if (THINKING) upstreamBody.thinking = { type: THINKING };
 
+  const lastUser = [...messages].reverse().find((m) => m.role === "user");
   const startedAt = Date.now();
   try {
     const upstream = await fetch(API_BASE, {
@@ -377,6 +506,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${apiKey}`,
+        ...(wantStream ? { "Accept": "text/event-stream" } : {}),
       },
       body: JSON.stringify(upstreamBody),
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
@@ -388,6 +518,16 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return json(502, { error: `大模型返回错误 ${upstream.status}`, detail });
     }
 
+    // 流式：边收边发，访客不用等整段生成完
+    if (wantStream && upstream.body) {
+      return streamReply(upstream, {
+        sessionId,
+        pageUrl,
+        question: lastUser ? lastUser.content : "",
+        startedAt,
+      });
+    }
+
     const result = await upstream.json();
     const reply = result?.choices?.[0]?.message?.content;
     if (typeof reply !== "string" || !reply.trim()) {
@@ -397,7 +537,6 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
     // 记录这一轮问答（后台「dialog」表可回看）。不 await：访客不等写库，
     // 这里只有真正拿到模型回答时才记录，演示回复/报错不会污染记录。
-    const lastUser = [...messages].reverse().find((m) => m.role === "user");
     if (lastUser) {
       fireAndForget(recordDialog({
         session_id: sessionId,

@@ -482,6 +482,146 @@
     });
   }
 
+  // —— 流式输出（SSE）：边生成边显示 ——
+  // 满足条件时才启用：fetch + ReadableStream + TextDecoder 齐全（Chrome 43+/Edge/Firefox 65+/Safari 10.1+）。
+  // 任何一项缺失就自动退回原来的「整段返回」，老浏览器行为完全不变。
+  var STREAM_SUPPORTED = (function () {
+    try {
+      return typeof fetch === "function" &&
+        typeof Promise === "function" &&
+        typeof window.TextDecoder === "function" &&
+        typeof window.ReadableStream === "function";
+    } catch (e) {
+      return false;
+    }
+  })();
+
+  // 流式提问：每收到一段增量就回调 onDelta，最终返回完整文本。
+  // 中途断流会抛错，调用方负责保留已显示的部分。
+  function postChatStream(url, headers, onDelta) {
+    var payload = { messages: chatHistory, stream: true };
+    var sid = chatSessionId();
+    if (sid) payload.sessionId = sid;
+    var page = chatPageUrl();
+    if (page) payload.pageUrl = page;
+
+    var hdrs = {};
+    for (var key in headers) {
+      if (Object.prototype.hasOwnProperty.call(headers, key)) hdrs[key] = headers[key];
+    }
+    hdrs["Accept"] = "text/event-stream";
+
+    return requestWithKeyFallback(url, {
+      method: "POST",
+      headers: hdrs,
+      body: JSON.stringify(payload)
+    }, CHAT_TIMEOUT_MS).then(function (res) {
+      if (!res.ok) throw new Error("接口 HTTP " + res.status);
+      if (!res.body || typeof res.body.getReader !== "function") {
+        throw new Error("不支持流式响应");
+      }
+
+      var reader = res.body.getReader();
+      var decoder = new TextDecoder("utf-8");
+      var buffer = "";
+      var full = "";
+      var idleTimer = null;
+
+      // 30 秒没有任何增量就当作断流，避免界面一直转圈
+      function resetIdle() {
+        if (idleTimer) window.clearTimeout(idleTimer);
+        idleTimer = window.setTimeout(function () {
+          try { reader.cancel(); } catch (e) {}
+        }, 30000);
+      }
+      function stopIdle() {
+        if (idleTimer) { window.clearTimeout(idleTimer); idleTimer = null; }
+      }
+
+      // 从缓冲区里取出一个完整事件；返回 true 表示收到了 done
+      function consumeEvent() {
+        var cut = buffer.indexOf("\n\n");
+        if (cut < 0) return false;
+        var evt = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        var isDone = false;
+        var lines = evt.split("\n");
+        for (var i = 0; i < lines.length; i++) {
+          var line = lines[i].replace(/^\s+/, "");
+          if (line.indexOf("data:") !== 0) continue;
+          var payloadText = line.slice(5).replace(/^\s+/, "");
+          if (!payloadText) continue;
+          var obj;
+          try { obj = JSON.parse(payloadText); } catch (e2) { continue; }
+          if (obj && typeof obj.error === "string" && obj.error) {
+            throw new Error(obj.error);
+          }
+          if (obj && typeof obj.delta === "string" && obj.delta) {
+            full += obj.delta;
+            if (onDelta) onDelta(obj.delta);
+          }
+          if (obj && obj.done) isDone = true;
+        }
+        return isDone;
+      }
+
+      function pump() {
+        return reader.read().then(function (chunk) {
+          if (chunk.done) {
+            stopIdle();
+            return full;
+          }
+          resetIdle();
+          buffer += decoder.decode(chunk.value, { stream: true });
+          var done = false;
+          var guard = 0;
+          try {
+            while (!done && guard < 500) {
+              done = consumeEvent();
+              guard++;
+            }
+          } catch (err) {
+            stopIdle();
+            try { reader.cancel(); } catch (e3) {}
+            throw err;
+          }
+          if (done) {
+            stopIdle();
+            try { reader.cancel(); } catch (e4) {}
+            return full;
+          }
+          return pump();
+        });
+      }
+
+      resetIdle();
+      return pump().then(function (text) {
+        stopIdle();
+        if (!text) throw new Error("流式响应为空");
+        return text;
+      });
+    });
+  }
+
+  // 按优先级依次尝试各目标；**一旦已经吐出内容就不再换目标重试**（否则会接出重复段落）
+  function askAvatarStream(onDelta) {
+    var targets = chatTargets();
+    var gotAny = false;
+    function track(delta) {
+      gotAny = true;
+      if (onDelta) onDelta(delta);
+    }
+    function attemptAt(idx) {
+      if (idx >= targets.length) return Promise.reject(new Error("无可用对话接口"));
+      return postChatStream(targets[idx].url, targets[idx].headers, track)
+        .catch(function (err) {
+          if (gotAny) throw err;
+          return attemptAt(idx + 1);
+        });
+    }
+    return attemptAt(0);
+  }
+
   // 依次尝试各目标，任一成功即返回；全部失败则抛错，由调用方回退 localReply
   function askAvatar() {
     var targets = chatTargets();
@@ -625,22 +765,72 @@
       return;
     }
 
-    askAvatarWithRetry()
+    var botNode = null;      // 流式时先建一个空气泡，之后往里填字
+    var streamed = "";       // 已经显示出来的文本
+
+    function ensureBotNode() {
+      if (botNode) return botNode;
+      if (typing && typing.parentNode) typing.parentNode.removeChild(typing);
+      typing = null;
+      botNode = addChatMessage("", "bot");
+      return botNode;
+    }
+
+    // 每到一段增量就追加到气泡里，并保持滚动贴底
+    function onDelta(chunk) {
+      streamed += chunk;
+      var node = ensureBotNode();
+      var span = node.firstChild;
+      if (span) span.textContent = streamed;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+
+    // 收尾：把最终文本落到气泡里（流式时最后一次覆盖，保证与完整回答一致）
+    function finish(reply) {
+      if (typing && typing.parentNode) typing.parentNode.removeChild(typing);
+      typing = null;
+      if (botNode) {
+        var span = botNode.firstChild;
+        if (span) span.textContent = reply;
+      } else {
+        addChatMessage(reply, "bot");
+      }
+      chatHistory.push({ role: "assistant", content: reply });
+      setBusy(false);
+      if (chatInput) chatInput.focus();
+    }
+
+    var streaming = STREAM_SUPPORTED;
+    var task = streaming ? askAvatarStream(onDelta) : askAvatarWithRetry();
+
+    task
       .then(function (reply) {
         avatarSetStatus(true);
-        return reply;
+        finish(reply);
       })
       .catch(function (err) {
         avatarSetStatus(false, err && err.message ? err.message : "网络异常");
         scheduleProbe();   // 后台继续探，网络恢复后徽标自动切回「AI 在线」
-        return localReply(value);
-      })
-      .then(function (reply) {
-        if (typing && typing.parentNode) typing.parentNode.removeChild(typing);
-        addChatMessage(reply, "bot");
-        chatHistory.push({ role: "assistant", content: reply });
-        setBusy(false);
-        if (chatInput) chatInput.focus();
+
+        // 已经显示了一部分：保留内容，补一句中断提示，不重试（否则会接出重复段落）
+        if (streamed) {
+          finish(streamed + "……（连接中断，可以再问一次）");
+          return;
+        }
+        // 非流式路径失败：直接演示回复（askAvatarWithRetry 内已重试过一次）
+        if (!streaming) {
+          finish(localReply(value));
+          return;
+        }
+        // 流式一个字都没出来：回退到整段请求再试，最后才用演示回复
+        return askAvatarWithRetry()
+          .then(function (reply) {
+            avatarSetStatus(true);
+            finish(reply);
+          })
+          .catch(function () {
+            finish(localReply(value));
+          });
       });
   }
 

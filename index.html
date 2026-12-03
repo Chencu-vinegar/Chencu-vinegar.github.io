@@ -8,7 +8,8 @@
   <link rel="stylesheet" href="styles/main.css" />
   <!-- 运行配置（公开信息，必须在 main.js 之前）：静态托管时反馈表单直连 Supabase -->
   <script src="scripts/config.js"></script>
-  <script src="scripts/main.js" defer></script>
+  <!-- ?v= 用于刷掉访客浏览器里的旧缓存：改了 main.js 就换个日期，保证新逻辑一定生效 -->
+  <script src="scripts/main.js?v=20261203" defer></script>
 </head>
 <body>
   <!-- 顶部导航 -->
