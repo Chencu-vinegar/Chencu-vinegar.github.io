@@ -51,7 +51,7 @@ create policy "anyone can read visible profile"
   to anon
   using (visible = true);
 
--- ---------- 初始化：把当前提示词里的 7 条事实搬进来 ----------
+-- ---------- 初始化：把公开事实搬进来 ----------
 -- 用 (section, label) 判重，重复执行不会插重复数据。
 insert into public.profile (section, label, content, sort_order)
 select v.section, v.label, v.content, v.sort_order
@@ -62,7 +62,9 @@ from (values
   ('基本信息', '兴趣方向', '创新实践、技术探索、人工智能',                      40),
   ('基本信息', '特点',     '相信「代码能改变世界」，把创新当作一种习惯，喜欢把想法动手实现并不断优化', 50),
   ('基本信息', '邮箱',     'chenquliang@tju.edu.cn',                          60),
-  ('基本信息', '微信',     '18603179528',                                     70)
+  ('基本信息', '微信',     '18603179528',                                     70),
+  ('技能',     '编程语言', 'Python（大一在学）',                               10),
+  ('方向',     '未来方向', '还没想好，先把基础打牢；对 AI 和创新实践有兴趣，但不排除别的方向', 10)
 ) as v(section, label, content, sort_order)
 where not exists (
   select 1 from public.profile p
