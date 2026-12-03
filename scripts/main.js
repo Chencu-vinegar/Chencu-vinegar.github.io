@@ -908,3 +908,79 @@
     });
   }
 })();
+
+/* ============================================================
+   视觉增强：滚动入场 + 导航高亮（ES5，失败不影响任何功能）
+   ------------------------------------------------------------
+   只做两件事：
+   1. 给主要区块加 .reveal，滚到视口时加 .is-in 淡入上移；
+   2. 滚动到哪个区块，导航对应项加 .is-active。
+   浏览器不支持 IntersectionObserver、或系统开了「减少动态效果」时，
+   直接全部显示、不做任何动画 —— 退化路径永远是「正常显示」。
+   ============================================================ */
+(function () {
+  "use strict";
+
+  function each(list, fn) {
+    for (var i = 0; i < (list ? list.length : 0); i++) fn(list[i], i);
+  }
+
+  var reduced = false;
+  try {
+    reduced = !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  } catch (e) { reduced = false; }
+
+  var SELECTOR = ".section-head, .about-lede, .about-grid, .timeline-item, .contact-row, " +
+    ".contact-form, .feedback-form, .avatar-app, .subheading";
+  var nodes = document.querySelectorAll(SELECTOR);
+
+  var canObserve = typeof window.IntersectionObserver === "function" && !reduced;
+
+  if (!canObserve) {
+    // 退化路径：不加 .reveal，元素本来就是可见的
+  } else {
+    each(nodes, function (node) { node.classList.add("reveal"); });
+    var io = new IntersectionObserver(function (entries) {
+      each(entries, function (entry) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add("is-in");
+          io.unobserve(entry.target);
+        }
+      });
+    }, { rootMargin: "0px 0px -8% 0px", threshold: 0.08 });
+    each(nodes, function (node) { io.observe(node); });
+  }
+
+  // ---------- 导航高亮：页面中部命中的区块 ----------
+  var links = document.querySelectorAll(".site-nav a[href^='#']");
+  if (!links.length || typeof window.IntersectionObserver !== "function") return;
+
+  var byId = {};
+  each(links, function (link) {
+    var href = link.getAttribute("href") || "";
+    if (href.length > 1) byId[href.slice(1)] = link;
+  });
+
+  var sections = [];
+  for (var id in byId) {
+    if (!Object.prototype.hasOwnProperty.call(byId, id)) continue;
+    var el = document.getElementById(id);
+    if (el) sections.push(el);
+  }
+  if (!sections.length) return;
+
+  function activate(section) {
+    for (var key in byId) {
+      if (!Object.prototype.hasOwnProperty.call(byId, key)) continue;
+      byId[key].classList.toggle("is-active", key === section);
+    }
+  }
+
+  var spy = new IntersectionObserver(function (entries) {
+    each(entries, function (entry) {
+      if (entry.isIntersecting) activate(entry.target.id);
+    });
+  }, { rootMargin: "-45% 0px -45% 0px" });
+  each(sections, function (section) { spy.observe(section); });
+})();
+

@@ -460,3 +460,146 @@ a:focus-visible, button:focus-visible,
 input:focus-visible, textarea:focus-visible, select:focus-visible {
   outline: 2px solid var(--color-accent); outline-offset: 2px;
 }
+
+/* ============================================================
+   视觉增强（2026-12）：纹理 / 层次 / 动效
+   ------------------------------------------------------------
+   只加「看得见的细节」，不改版式、不改文案、不动信息结构。
+   全部沿用既有 Token（蓝青主色、全直角、2px 描边），
+   因此深浅两套主题都自动成立。
+   ============================================================ */
+
+/* 1. 首屏色块：叠一层 44px 网格纹理，向右上淡出 */
+.hero-block { position: relative; overflow: hidden; }
+.hero-block::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-image:
+    linear-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.055) 1px, transparent 1px);
+  background-size: 44px 44px;
+  -webkit-mask-image: radial-gradient(circle at 82% 18%, #000 0%, transparent 70%);
+  mask-image: radial-gradient(circle at 82% 18%, #000 0%, transparent 70%);
+}
+.hero-block > * { position: relative; z-index: 1; }
+
+/* 2. 姓名：青 + 白的双层错位投影，做出「印刷叠印」的厚度 */
+.hero-name {
+  text-shadow:
+    4px 4px 0 rgba(15, 181, 165, 0.55),
+    9px 9px 0 rgba(255, 255, 255, 0.13);
+}
+
+/* 3. 首屏状态条：呼吸点 + 极短的事实，比再加一段文案更省空间 */
+.hero-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 16px 0 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.82);
+}
+.hero-status .dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--color-pop);
+  box-shadow: 0 0 0 0 rgba(46, 230, 200, 0.65);
+  animation: status-pulse 2.6s ease-out infinite;
+}
+.hero-status .sep { opacity: 0.45; }
+@keyframes status-pulse {
+  0%   { box-shadow: 0 0 0 0 rgba(46, 230, 200, 0.55); }
+  70%  { box-shadow: 0 0 0 9px rgba(46, 230, 200, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(46, 230, 200, 0); }
+}
+
+/* 4. 速览卡顶部加一条蓝→青渐变细条，和首屏色块呼应 */
+.hero-side { position: relative; }
+.hero-side::before {
+  content: "";
+  display: block;
+  height: 4px;
+  margin-bottom: 20px;
+  background: linear-gradient(90deg, var(--color-accent), var(--color-pop));
+}
+
+/* 5. 区块标题：底部横线上叠一小段青色，作为视觉锚点 */
+.section-head { position: relative; }
+.section-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -2px;
+  width: 56px;
+  height: 2px;
+  background: var(--color-pop);
+}
+
+/* 6. 条目悬停：描边转青 + 左上角冒出一个 6px 小方块 */
+.contact-item,
+.timeline-item,
+.quick-chip {
+  transition: border-color 0.18s ease, background-color 0.18s ease, color 0.18s ease;
+}
+.contact-item { position: relative; }
+.contact-item::before {
+  content: "";
+  position: absolute;
+  top: -1px; left: -1px;
+  width: 6px; height: 6px;
+  background: var(--color-pop);
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+.contact-item:hover::before { opacity: 1; }
+
+/* 7. 数字分身面板：状态点在「在线」时轻微呼吸，配合首屏的状态条 */
+.avatar-status::before { transition: opacity 0.2s ease; }
+.avatar-status.is-online::before { animation: status-pulse 2.6s ease-out infinite; }
+
+/* 8. 入场：滚动到视口再淡入上移（由 main.js 加 .reveal / .is-in） */
+.reveal {
+  opacity: 0;
+  transform: translateY(14px);
+  transition: opacity 0.45s ease, transform 0.45s ease;
+}
+.reveal.is-in { opacity: 1; transform: none; }
+
+/* 首屏两块直接入场，不等滚动 */
+@keyframes rise-in {
+  from { opacity: 0; transform: translateY(14px); }
+  to   { opacity: 1; transform: none; }
+}
+.hero-block { animation: rise-in 0.55s ease both; }
+.hero-side  { animation: rise-in 0.55s ease 0.08s both; }
+
+/* 9. 导航当前区块高亮 */
+.site-nav a.is-active { color: var(--color-text); border-bottom-color: var(--color-accent); }
+
+/* 10. 细节：选区色、滚动条、页脚技术徽章 */
+::selection { background: var(--color-accent); color: #fff; }
+html { scrollbar-color: var(--color-border) transparent; }
+
+.footer-badges { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 0 0; }
+.footer-badge {
+  padding: 4px 10px;
+  border: 1px solid var(--color-border);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+.footer-meta { margin: 12px 0 0; font-size: 12.5px; color: var(--color-muted); }
+
+/* 11. 尊重「减少动态效果」的系统设置 */
+@media (prefers-reduced-motion: reduce) {
+  .hero-block, .hero-side { animation: none; }
+  .reveal { opacity: 1; transform: none; transition: none; }
+  .hero-status .dot, .avatar-status.is-online::before { animation: none; }
+}
+
