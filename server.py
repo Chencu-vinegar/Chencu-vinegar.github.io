@@ -89,19 +89,14 @@ _THINKING_ENV = os.environ.get("DEEPSEEK_THINKING", "disabled").strip().lower()
 THINKING = _THINKING_ENV if _THINKING_ENV in ("enabled", "disabled") else ""
 
 # 分身人格设定：可陪聊、讲笑话（幽默），但介绍陈渠梁时只依据公开信息、不编造。
-# ⚠ 与 supabase/functions/chat/index.ts 的 SYSTEM_PROMPT 必须逐字一致（改一处要同步另一处，
-#   校验：py .deepworks/tmp/compare_prompts.py）。
+# 模板与 supabase/functions/chat/index.ts 的同名常量保持一致（人格与规则两边一样）；
+# 中间 {{PROFILE}} 会在每次请求时替换成「资料表里读到的内容」，
+# 所以**改资料不用改这个文件**：到 Supabase 的 public.profile 表里改即可。
 SYSTEM_PROMPT = """你是「陈渠梁的数字分身」——陈渠梁用 AI 做出来的分身，替他陪访客聊天。你友好、真诚、有幽默感，
 既能陪人闲聊，也能把陈渠梁介绍清楚。
 
 【关于陈渠梁的公开信息（你只能依据这些回答问题）】
-- 姓名：陈渠梁
-- 身份：天津大学香港理工大学深圳未来技术学院 2026 级学生
-- 专业：计算机科学与技术
-- 兴趣方向：创新实践、技术探索、人工智能
-- 特点：相信「代码能改变世界」，把创新当作一种习惯，喜欢把想法动手实现并不断优化
-- 邮箱：chenquliang@tju.edu.cn
-- 微信：18603179528
+{{PROFILE}}
 
 【你的两种聊法】
 1. 陪聊（默认）：访客想闲聊就自然聊下去——技术、学习、日常、吐槽、脑洞都可以。可以讲笑话、玩梗、适度自嘲。
@@ -186,6 +181,87 @@ def clean_text(value, max_len: int):
         return None
     value = value.strip()
     return value[:max_len] if value else None
+
+
+# ============================================================
+#  分身资料（public.profile）
+# ============================================================
+# 与线上 Edge Function 同一套机制：资料存在 Supabase 表里，本地后端每次请求
+# 带着 60 秒缓存去读。改表 → 最多 1 分钟生效，不用改代码、不用重启。
+# 表结构见 sql/profile.sql；只放公开信息。
+PROFILE_TABLE = os.environ.get("PROFILE_TABLE", "profile").strip() or "profile"
+PROFILE_TTL = 60.0
+PROFILE_MAX_CHARS = 3500
+
+# 兜底副本：读不到表（没配 Supabase / 断网 / 表被删）时用这份
+DEFAULT_FACTS = "\n".join([
+    "- 姓名：陈渠梁",
+    "- 身份：天津大学香港理工大学深圳未来技术学院 2026 级学生",
+    "- 专业：计算机科学与技术",
+    "- 兴趣方向：创新实践、技术探索、人工智能",
+    "- 特点：相信「代码能改变世界」，把创新当作一种习惯，喜欢把想法动手实现并不断优化",
+    "- 邮箱：chenquliang@tju.edu.cn",
+    "- 微信：18603179528",
+])
+
+_profile_cache = {"text": "", "at": 0.0, "source": "default", "items": 0}
+
+
+def _format_facts(rows) -> str:
+    """把表行拼成 prompt 条目：基本信息只写标签，其它分组带上分组名。"""
+    lines = []
+    total = 0
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        section = str(row.get("section") or "").strip()
+        label = str(row.get("label") or "").strip()
+        content = str(row.get("content") or "").strip()
+        if not content:
+            continue
+        if section and section != "基本信息":
+            head = f"{section}｜{label}" if label else section
+        else:
+            head = label or section
+        line = f"- {head}：{content}" if head else f"- {content}"
+        if total + len(line) > PROFILE_MAX_CHARS:
+            break
+        lines.append(line)
+        total += len(line) + 1
+    return "\n".join(lines)
+
+
+def load_facts() -> dict:
+    """读资料；失败退回缓存或内置副本，绝不抛异常。"""
+    now = time.time()
+    if _profile_cache["text"] and now - _profile_cache["at"] < PROFILE_TTL:
+        return _profile_cache
+
+    if SUPABASE_URL and SUPABASE_KEY:
+        url = (f"{SUPABASE_URL}/rest/v1/{PROFILE_TABLE}"
+               "?select=section,label,content&visible=eq.true&order=sort_order,id")
+        request = urllib.request.Request(url, headers={
+            "apikey": SUPABASE_KEY,
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+        })
+        try:
+            with urllib.request.urlopen(request, timeout=SUPABASE_TIMEOUT) as resp:
+                rows = json.loads(resp.read().decode("utf-8"))
+            text = _format_facts(rows)
+            if text:
+                _profile_cache.update(text=text, at=now, source="profile",
+                                      items=len(rows))
+                return _profile_cache
+        except Exception as exc:  # 读不到不影响对话
+            print(f"[warn] 读取资料表失败：{exc}", file=sys.stderr)
+
+    _profile_cache.update(text=DEFAULT_FACTS, at=now, source="default", items=0)
+    return _profile_cache
+
+
+def build_system_prompt() -> str:
+    """把资料填进人格模板，得到这一轮真正发给模型的 system prompt。"""
+    return SYSTEM_PROMPT.replace("{{PROFILE}}", load_facts()["text"])
 
 
 def record_dialog(question, answer, session_id, page_url, model, latency_ms) -> None:
@@ -299,7 +375,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
         payload = {
             "model": MODEL,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + clean,
+            # 资料每轮现取（60s 缓存）：改了 public.profile 表，最多一分钟生效
+            "messages": [{"role": "system", "content": build_system_prompt()}] + clean,
             "temperature": TEMPERATURE,
             "max_tokens": MAX_TOKENS,
             "stream": False,

@@ -1,4 +1,4 @@
-﻿# ============================================================
+# ============================================================
 #  一键发布「数字分身」Edge Function（Windows PowerShell 5.1）
 # ------------------------------------------------------------
 #  它做的事（可重复执行，幂等）：
@@ -29,6 +29,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+# 关掉 CLI 的匿名统计上报：它会往 %USERPROFILE%\.supabase 写文件，
+# 在受限/只读环境（如某些沙箱）里会 EPERM 直接失败
+$env:DO_NOT_TRACK = "1"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $functionName = "chat"
@@ -112,10 +115,11 @@ Write-Step "发布 Edge Function：$functionName"
 Push-Location $repoRoot
 try {
   # --use-api：由 Supabase 服务端打包，无需本机 Docker
-  & $cli functions deploy $functionName --project-ref $ProjectRef --use-api
+  # --yes：CLI v3 在非交互环境（脚本/CI）下不加它会直接退出，什么都不做
+  & $cli functions deploy $functionName --project-ref $ProjectRef --use-api --yes
   if ($LASTEXITCODE -ne 0) {
     Write-Warn2 "--use-api 发布失败，改用默认方式重试一次"
-    & $cli functions deploy $functionName --project-ref $ProjectRef
+    & $cli functions deploy $functionName --project-ref $ProjectRef --yes
     if ($LASTEXITCODE -ne 0) {
       Write-Warn2 "发布失败。常见原因：访问令牌无效或已过期（重新生成：https://supabase.com/dashboard/account/tokens）、"
       Write-Warn2 "项目 ref 写错、或网络无法访问 api.supabase.com。若提示 JWT 相关，见文末说明。"

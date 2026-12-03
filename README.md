@@ -126,8 +126,12 @@ powershell -ExecutionPolicy Bypass -File tools\deploy-chat-function.ps1
 - 也可以完全在网页上做：Supabase 控制台 → Edge Functions → 新建名为 `chat` 的函数 → 粘贴 `supabase/functions/chat/index.ts` → 关闭 JWT 强校验 → 在 Secrets 里加 `DEEPSEEK_API_KEY`。完整步骤见 `docs/05-技术方案.md` §4.2。
 - 想退回演示模式：把 `scripts/config.js` 的 `chatUrl` 置为空字符串并 push。
 
-> 分身的人格与知识来源定义在 `server.py` 与 `supabase/functions/chat/index.ts` 顶部的 `SYSTEM_PROMPT`，**改一处要同步另一处**（校验：`py .deepworks/tmp/compare_prompts.py`）。
-> 人格为「陪聊 + 介绍」双模式：可以闲聊、讲笑话，但介绍本人时只依据公开信息、绝不编造。
+> **分身的「资料」存在 Supabase 的 `public.profile` 表里**（不是写死在代码里）：
+> 在 Table Editor 改一行，最多 60 秒生效，**不用重新部署函数**。字段说明与增删改示例见
+> [`docs/10-维护分身资料.md`](docs/10-维护分身资料.md)，建表脚本 `sql/profile.sql`。
+> 人格与回答规则（性格、幽默尺度、不编造的底线）仍在 `server.py` 与 `supabase/functions/chat/index.ts`
+> 的 `SYSTEM_PROMPT` 模板里，**这两份要保持一致**；资料由模板中的 `{{PROFILE}}` 在运行时填充。
+> 人格为「陪聊 + 介绍」双模式：可以闲聊、讲笑话，但介绍本人时只依据资料表内容、绝不编造。
 
 ## 意见反馈（Supabase）
 

@@ -131,13 +131,7 @@ const SYSTEM_PROMPT = `你是「陈渠梁的数字分身」——陈渠梁用 AI
 既能陪人闲聊，也能把陈渠梁介绍清楚。
 
 【关于陈渠梁的公开信息（你只能依据这些回答问题）】
-- 姓名：陈渠梁
-- 身份：天津大学香港理工大学深圳未来技术学院 2026 级学生
-- 专业：计算机科学与技术
-- 兴趣方向：创新实践、技术探索、人工智能
-- 特点：相信「代码能改变世界」，把创新当作一种习惯，喜欢把想法动手实现并不断优化
-- 邮箱：chenquliang@tju.edu.cn
-- 微信：18603179528
+{{PROFILE}}
 
 【你的两种聊法】
 1. 陪聊（默认）：访客想闲聊就自然聊下去——技术、学习、日常、吐槽、脑洞都可以。可以讲笑话、玩梗、适度自嘲。
@@ -160,6 +154,96 @@ const SYSTEM_PROMPT = `你是「陈渠梁的数字分身」——陈渠梁用 AI
 - 中文、口语化、简洁。
 - 介绍陈渠梁：2-4 句；闲聊：1-3 句；讲笑话可以更长一些，但要讲完。
 - 表情符号偶尔用一两个就好，不要堆砌。`;
+
+// ---------- 资料：优先读数据库 public.profile，读不到用内置兜底 ----------
+// 这样改「分身知道什么」不用重新部署函数：在 Supabase Table Editor 改一行，
+// 最多 60 秒后自动生效（模块级缓存，避免每次对话都查一次库）。
+// 表结构见 sql/profile.sql；只用来存公开信息。
+const DEFAULT_FACTS = [
+  "- 姓名：陈渠梁",
+  "- 身份：天津大学香港理工大学深圳未来技术学院 2026 级学生",
+  "- 专业：计算机科学与技术",
+  "- 兴趣方向：创新实践、技术探索、人工智能",
+  "- 特点：相信「代码能改变世界」，把创新当作一种习惯，喜欢把想法动手实现并不断优化",
+  "- 邮箱：chenquliang@tju.edu.cn",
+  "- 微信：18603179528",
+].join("\n");
+
+const PROFILE_TTL_MS = 60_000;      // 缓存 60 秒：改完表稍等一下即可
+const PROFILE_MAX_CHARS = 3500;     // 防止资料无限膨胀把 prompt 撑爆
+
+type ProfileRow = { section?: unknown; label?: unknown; content?: unknown };
+const profileCache: { text: string; at: number; source: string; items: number } = {
+  text: "",
+  at: 0,
+  source: "default",
+  items: 0,
+};
+
+/** 把表里的行拼成 prompt 里的条目文本。 */
+function formatFacts(rows: ProfileRow[]): string {
+  const lines: string[] = [];
+  let total = 0;
+  for (const row of rows) {
+    const section = typeof row.section === "string" ? row.section.trim() : "";
+    const label = typeof row.label === "string" ? row.label.trim() : "";
+    const content = typeof row.content === "string" ? row.content.trim() : "";
+    if (!content) continue;
+    const head = section && section !== "基本信息"
+      ? (label ? `${section}｜${label}` : section)
+      : (label || section);
+    const line = head ? `- ${head}：${content}` : `- ${content}`;
+    if (total + line.length > PROFILE_MAX_CHARS) break;
+    lines.push(line);
+    total += line.length + 1;
+  }
+  return lines.join("\n");
+}
+
+/** 读公开资料；任何失败都退回缓存或内置副本，绝不影响对话。 */
+async function loadFacts(): Promise<{ text: string; source: string; items: number }> {
+  if (profileCache.text && Date.now() - profileCache.at < PROFILE_TTL_MS) {
+    return profileCache;
+  }
+  if (SUPABASE_URL && LOG_KEY) {
+    try {
+      const url = `${SUPABASE_URL}/rest/v1/profile` +
+        "?select=section,label,content&visible=eq.true&order=sort_order,id";
+      const resp = await fetch(url, {
+        headers: { "apikey": LOG_KEY, "Authorization": `Bearer ${LOG_KEY}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (resp.ok) {
+        const rows = await resp.json() as ProfileRow[];
+        const text = Array.isArray(rows) ? formatFacts(rows) : "";
+        if (text) {
+          profileCache.text = text;
+          profileCache.at = Date.now();
+          profileCache.source = "profile";
+          profileCache.items = rows.length;
+          return profileCache;
+        }
+      } else {
+        console.warn(`[chat] 读取资料表失败 HTTP ${resp.status}`);
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.warn(`[chat] 读取资料表异常: ${message}`);
+    }
+  }
+  profileCache.text = DEFAULT_FACTS;
+  profileCache.at = Date.now();
+  profileCache.source = "default";
+  profileCache.items = 0;
+  return profileCache;
+}
+
+/** 把资料填进人格模板，得到这一轮真正发给模型的 system prompt。 */
+async function buildSystemPrompt(): Promise<string> {
+  const facts = await loadFacts();
+  return SYSTEM_PROMPT.replace("{{PROFILE}}", facts.text);
+}
+
 
 // ---------- 跨域（GitHub Pages 与本地 localhost 都要能调） ----------
 const ALLOWED_ORIGIN = Deno.env.get("ALLOWED_ORIGIN") ?? "*";
@@ -223,10 +307,14 @@ Deno.serve(async (req: Request): Promise<Response> => {
 
   // 健康探测：前端据此显示「● AI 在线」或「● 演示模式」
   if (req.method === "GET") {
+    // 顺手预热资料缓存，并回报资料是从表读的还是内置兜底（便于排查）
+    const facts = await loadFacts();
     return json(200, {
       aiEnabled: Boolean(apiKey),
       model: MODEL,
       source: "supabase-edge-function",
+      profileSource: facts.source,
+      profileItems: facts.items,
     });
   }
 
@@ -269,9 +357,12 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const sessionId = txt(payloadObj.sessionId ?? payloadObj.session_id, SESSION_MAX);
   const pageUrl = txt(payloadObj.pageUrl ?? payloadObj.page_url, PAGE_URL_MAX);
 
+  // 资料每轮现取（带 60s 缓存）：改了 profile 表，最多一分钟就对访客生效
+  const systemPrompt = await buildSystemPrompt();
+
   const upstreamBody: Record<string, unknown> = {
     model: MODEL,
-    messages: [{ role: "system", content: SYSTEM_PROMPT }, ...messages],
+    messages: [{ role: "system", content: systemPrompt }, ...messages],
     temperature: TEMPERATURE,
     max_tokens: MAX_TOKENS,
     stream: false,
